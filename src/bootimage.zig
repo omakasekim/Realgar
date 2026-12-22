@@ -65,8 +65,15 @@ pub const ElfInfo = struct {
 
     /// Physical load address of a byte at file offset `off`, if a PT_LOAD covers it.
     pub fn fileOffsetToPhys(self: *const ElfInfo, off: u64) ?u64 {
+        return self.fileRangeToPhys(off, 1);
+    }
+
+    /// Physical load address of the `len` bytes at file offset `off`, if a
+    /// single PT_LOAD carries all of them from the file.
+    pub fn fileRangeToPhys(self: *const ElfInfo, off: u64, len: u64) ?u64 {
         for (self.loads()) |s| {
-            if (off >= s.offset and off - s.offset < s.filesz) return s.paddr + (off - s.offset);
+            if (off >= s.offset and off - s.offset < s.filesz and len <= s.filesz - (off - s.offset))
+                return s.paddr + (off - s.offset);
         }
         return null;
     }
@@ -126,17 +133,17 @@ pub const Report = struct {
     pub fn mb1Phys(self: *const Report) ?u64 {
         const h = self.mb1 orelse return null;
         const e = self.elf orelse return null;
-        return e.fileOffsetToPhys(h.offset);
+        return e.fileRangeToPhys(h.offset, 12);
     }
 
     pub fn mb2Phys(self: *const Report) ?u64 {
         const h = self.mb2 orelse return null;
         const e = self.elf orelse return null;
-        return e.fileOffsetToPhys(h.offset);
+        return e.fileRangeToPhys(h.offset, h.header_length);
     }
 
     /// A loader can boot the image through multiboot2 and, for ELF images,
-    /// the header bytes are part of a loaded segment.
+    /// every header byte is part of one loaded segment.
     pub fn bootableMultiboot2(self: *const Report) bool {
         if (self.mb2 == null) return false;
         if (self.elf != null) return self.mb2Phys() != null;
@@ -414,4 +421,21 @@ test "text and JSON reports carry the same facts" {
     try testing.expectEqual(@as(usize, 2), mb2.get("tags").?.array.items.len);
     try testing.expect(root.get("multiboot2_bootable").?.bool);
     try testing.expect(root.get("elf_error").? == .null);
+}
+
+test "header that only starts inside a loaded segment is not bootable" {
+    var buf: [0x1100]u8 = undefined;
+    const image = buildTestElf(&buf);
+    // The segment now ends at file offset 0x1020: the first 16 bytes of the
+    // 48-byte multiboot2 header at 0x1010 are loaded, the rest is not.
+    std.mem.writeInt(u64, image[64 + 32 ..][0..8], 0x20, .little);
+    const r = inspect(image);
+    try testing.expect(r.mb2 != null);
+    try testing.expect(r.mb2Phys() == null);
+    try testing.expect(!r.bootableMultiboot2());
+    // The 12-byte multiboot1 header at 0x1000 is still fully loaded.
+    try testing.expectEqual(@as(?u64, 0x100000), r.mb1Phys());
+    // Shrinking further leaves the multiboot1 header half loaded too.
+    std.mem.writeInt(u64, image[64 + 32 ..][0..8], 0x8, .little);
+    try testing.expect(inspect(image).mb1Phys() == null);
 }

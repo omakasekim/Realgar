@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.0] - 2026-12-22
+
+### Changed
+- Frame bitmap range operations (`addFreeRegion`, `reserveRegion`, `allocContiguous`, `freeContiguous`) work a 64-bit word at a time with masks and popcount instead of one frame per iteration. `fromMemoryMap` on a 4 GiB map went from 1818 us to 28 us (ReleaseFast, Apple M-series).
+- `allocContiguous` keeps a low-water mark below which every frame is in use and rejects most candidates from the first bitmap word: 64 x `allocContiguous(512, 512)` after 1 GiB of single-frame allocations went from 99 us to 12 us, on a 2 MiB-fragmented prefix from 128 us to 74 us, and 64 x `allocContiguous(16, 1)` from 31.5 us to 0.4 us. Allocation results are identical (first fit, lowest address).
+
+### Fixed
+- `realgar inspect` and `zig build inspect` treated a multiboot1 or multiboot2 header as loaded when only its first byte was inside a PT_LOAD segment's file bytes; the whole header must now lie inside one segment.
+
+### Added
+- `zig build bench`: frame allocator benchmark on a 4 GiB bitmap.
+- Tests: whole-header segment check, word-wise range operations against a per-frame model, exact first-fit comparison in the randomized allocator test, end-of-bitmap edge cases (49 tests in total).
+
 ## [0.2.0] - 2026-11-20
 
 ### Added

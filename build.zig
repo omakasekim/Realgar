@@ -45,6 +45,24 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_unit_tests.step);
 
+    // Frame allocator benchmark (always ReleaseFast).
+    const bench = b.addExecutable(.{
+        .name = "pmm-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/pmm_bench.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "realgar", .module = b.createModule(.{
+                .root_source_file = b.path("src/main.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+            }) }},
+        }),
+    });
+    const run_bench = b.addRunArtifact(bench);
+    const bench_step = b.step("bench", "Benchmark the physical frame allocator (ReleaseFast)");
+    bench_step.dependOn(&run_bench.step);
+
     // Validate the multiboot headers of the freshly linked kernel image with the
     // host inspector; the step fails if no loadable multiboot2 header is found.
     const inspect_kernel = b.addRunArtifact(exe);

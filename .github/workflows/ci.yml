@@ -22,4 +22,5 @@ jobs:
       - run: zig build test
       - run: zig build -Doptimize=ReleaseSmall
       - run: zig build inspect
+      - run: zig build bench
       - run: python3 .github/scripts/repo_guard.py .

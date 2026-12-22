@@ -49,6 +49,9 @@ pub const BitmapAllocator = struct {
     free_frames: u64,
     /// Word index where the next single-frame search starts (next-fit).
     hint: usize,
+    /// Every frame below this index is in use. Lets contiguous searches skip a
+    /// fully allocated prefix; only frees move it down.
+    low_free: u64,
 
     /// Creates an allocator tracking `frame_count` frames with every frame in use.
     /// `frame_count` is clamped to what the bitmap can describe.
@@ -60,6 +63,7 @@ pub const BitmapAllocator = struct {
             .frame_count = @min(frame_count, capacity),
             .free_frames = 0,
             .hint = 0,
+            .low_free = 0,
         };
     }
 
@@ -76,8 +80,49 @@ pub const BitmapAllocator = struct {
         self.words[@intCast(frame / 64)] |= @as(u64, 1) << @as(u6, @intCast(frame % 64));
     }
 
-    inline fn clearBit(self: *BitmapAllocator, frame: u64) void {
-        self.words[@intCast(frame / 64)] &= ~(@as(u64, 1) << @as(u6, @intCast(frame % 64)));
+    /// Mask of bits [lo, hi) within one 64-bit word, 0 <= lo < hi <= 64.
+    inline fn wordMask(lo: u64, hi: u64) u64 {
+        const width: u7 = @intCast(hi - lo);
+        const ones: u64 = if (width == 64) std.math.maxInt(u64) else (@as(u64, 1) << @as(u6, @intCast(width))) - 1;
+        return ones << @as(u6, @intCast(lo));
+    }
+
+    /// Sets (`used` = true) or clears every bit in frames [first, last) a word at
+    /// a time and returns how many bits actually changed.
+    fn fillRange(self: *BitmapAllocator, first: u64, last: u64, used: bool) u64 {
+        var changed: u64 = 0;
+        var f = first;
+        while (f < last) {
+            const wi: usize = @intCast(f / 64);
+            const lo = f % 64;
+            const hi = @min(64, lo + (last - f));
+            const mask = wordMask(lo, hi);
+            const w = self.words[wi];
+            if (used) {
+                changed += @popCount(~w & mask);
+                self.words[wi] = w | mask;
+            } else {
+                changed += @popCount(w & mask);
+                self.words[wi] = w & ~mask;
+            }
+            f += hi - lo;
+        }
+        return changed;
+    }
+
+    /// First frame in [from, limit) whose bit equals `used`, or `limit`.
+    fn findBit(self: *const BitmapAllocator, from: u64, limit: u64, used: bool) u64 {
+        var f = from;
+        while (f < limit) {
+            const wi: usize = @intCast(f / 64);
+            const lo = f % 64;
+            // Bits that match what we look for, from `lo` upward.
+            const w = if (used) self.words[wi] else ~self.words[wi];
+            const hits = w & (@as(u64, std.math.maxInt(u64)) << @as(u6, @intCast(lo)));
+            if (hits != 0) return @min(@as(u64, wi) * 64 + @ctz(hits), limit);
+            f = (@as(u64, wi) + 1) * 64;
+        }
+        return limit;
     }
 
     /// Frames fully contained in [base, base+length), clamped to the tracked range.
@@ -100,25 +145,14 @@ pub const BitmapAllocator = struct {
     /// Marks every whole frame inside the range as free.
     pub fn addFreeRegion(self: *BitmapAllocator, base: u64, length: u64) void {
         const r = self.innerFrames(base, length);
-        var f = r[0];
-        while (f < r[1]) : (f += 1) {
-            if (self.isSet(f)) {
-                self.clearBit(f);
-                self.free_frames += 1;
-            }
-        }
+        if (r[0] < r[1]) self.low_free = @min(self.low_free, r[0]);
+        self.free_frames += self.fillRange(r[0], r[1], false);
     }
 
     /// Marks every frame the range touches as in use.
     pub fn reserveRegion(self: *BitmapAllocator, base: u64, length: u64) void {
         const r = self.outerFrames(base, length);
-        var f = r[0];
-        while (f < r[1]) : (f += 1) {
-            if (!self.isSet(f)) {
-                self.setBit(f);
-                self.free_frames -= 1;
-            }
-        }
+        self.free_frames -= self.fillRange(r[0], r[1], true);
     }
 
     pub fn isFree(self: *const BitmapAllocator, addr: u64) bool {
@@ -153,21 +187,29 @@ pub const BitmapAllocator = struct {
     pub fn allocContiguous(self: *BitmapAllocator, count: u64, align_frames: u64) ?u64 {
         if (count == 0 or align_frames == 0 or !std.math.isPowerOfTwo(align_frames)) return null;
         if (count > self.free_frames) return null;
-        var start: u64 = 0;
-        while (start + count <= self.frame_count) {
-            var run: u64 = 0;
-            while (run < count and !self.isSet(start + run)) : (run += 1) {}
-            if (run == count) {
-                var f = start;
-                while (f < start + count) : (f += 1) self.setBit(f);
+        const n = self.frame_count;
+        self.low_free = self.findBit(self.low_free, n, false);
+        var start = std.mem.alignForward(u64, self.low_free, align_frames);
+        while (true) {
+            // From a used frame, jump to the next free one and realign.
+            if (start >= n) return null;
+            if (self.isSet(start)) start = std.mem.alignForward(u64, self.findBit(start, n, false), align_frames);
+            if (start >= n or count > n - start) return null;
+            // Fast reject from the first word of the run, which is usually decisive.
+            const head = self.words[@intCast(start / 64)] >> @as(u6, @intCast(start % 64));
+            if (head != 0 and @ctz(head) < count) {
+                start = std.mem.alignForward(u64, start + @ctz(head) + 1, align_frames);
+                continue;
+            }
+            const used = self.findBit(start, start + count, true);
+            if (used == start + count) {
+                _ = self.fillRange(start, start + count, true);
                 self.free_frames -= count;
                 return start << FRAME_SHIFT;
             }
-            // Skip past the used frame that broke the run, then realign.
-            const next = start + run + 1;
-            start = std.mem.alignForward(u64, next, align_frames);
+            // The next aligned start past the used frame that broke the run.
+            start = std.mem.alignForward(u64, used + 1, align_frames);
         }
-        return null;
     }
 
     /// Returns one frame. Rejects unaligned, untracked and already-free addresses.
@@ -182,12 +224,9 @@ pub const BitmapAllocator = struct {
         if (addr % FRAME_SIZE != 0) return error.Misaligned;
         const first = addr / FRAME_SIZE;
         if (first >= self.frame_count or count > self.frame_count - first) return error.OutOfRange;
-        var f = first;
-        while (f < first + count) : (f += 1) {
-            if (!self.isSet(f)) return error.DoubleFree;
-        }
-        f = first;
-        while (f < first + count) : (f += 1) self.clearBit(f);
+        if (self.findBit(first, first + count, false) != first + count) return error.DoubleFree;
+        _ = self.fillRange(first, first + count, false);
+        self.low_free = @min(self.low_free, first);
         self.free_frames += count;
         self.hint = @intCast(first / 64);
     }
@@ -411,14 +450,21 @@ test "randomized operations agree with a reference model" {
             else => {
                 const count = rand.intRangeAtMost(u64, 1, 8);
                 const al = @as(u64, 1) << rand.uintLessThan(u6, 4);
-                if (a.allocContiguous(count, al)) |addr| {
-                    const f = addr / FRAME_SIZE;
-                    try testing.expect(f % al == 0);
+                // Reference: the lowest aligned start whose whole run is free.
+                var expected: ?u64 = null;
+                var st: u64 = 0;
+                search: while (st + count <= N) : (st += al) {
                     var k: u64 = 0;
-                    while (k < count) : (k += 1) {
-                        try testing.expect(!model[@intCast(f + k)]);
-                        model[@intCast(f + k)] = true;
-                    }
+                    while (k < count) : (k += 1) if (model[@intCast(st + k)]) continue :search;
+                    expected = st * FRAME_SIZE;
+                    break;
+                }
+                const got = a.allocContiguous(count, al);
+                try testing.expectEqual(expected, got);
+                if (got) |addr| {
+                    const f = addr / FRAME_SIZE;
+                    var k: u64 = 0;
+                    while (k < count) : (k += 1) model[@intCast(f + k)] = true;
                 }
             },
         }
@@ -429,4 +475,46 @@ test "randomized operations agree with a reference model" {
         try testing.expectEqual(free_model, a.free_frames);
     }
     for (model, 0..) |used, f| try testing.expectEqual(!used, a.isFree(f * FRAME_SIZE));
+}
+
+test "word-wise range operations match a per-frame model at every alignment" {
+    const N = 200; // not a multiple of 64, so the last word is partial
+    var words: [wordsForFrames(N)]u64 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x5EED_B17);
+    const rand = prng.random();
+    for (0..4000) |_| {
+        var a = BitmapAllocator.init(&words, N);
+        var model: [N]bool = @splat(true);
+        for (0..6) |_| {
+            const first = rand.uintLessThan(u64, N + 8);
+            const len = rand.uintLessThan(u64, 140);
+            const free_it = rand.boolean();
+            if (free_it) a.addFreeRegion(first * FRAME_SIZE, len * FRAME_SIZE) else a.reserveRegion(first * FRAME_SIZE, len * FRAME_SIZE);
+            var f = first;
+            while (f < @min(first + len, N)) : (f += 1) model[@intCast(f)] = !free_it;
+        }
+        var free_model: u64 = 0;
+        for (model, 0..) |used, f| {
+            try testing.expectEqual(!used, a.isFree(f * FRAME_SIZE));
+            if (!used) free_model += 1;
+        }
+        try testing.expectEqual(free_model, a.free_frames);
+        // Bits past frame_count stay set, so alloc never returns an untracked frame.
+        try testing.expectEqual(@as(u64, std.math.maxInt(u64) >> (N % 64)), words[words.len - 1] >> (N % 64));
+    }
+}
+
+test "contiguous search stops cleanly at the end of a bitmap that fills its last word" {
+    var words: [2]u64 = undefined;
+    var a = BitmapAllocator.init(&words, 128);
+    a.addFreeRegion(127 * FRAME_SIZE, FRAME_SIZE);
+    try testing.expect(a.allocContiguous(1, 64) == null);
+    try testing.expect(a.allocContiguous(2, 1) == null);
+    try testing.expectEqual(@as(?u64, 127 * FRAME_SIZE), a.allocContiguous(1, 1));
+    try testing.expect(a.allocContiguous(1, 1) == null);
+    // A free below the low-water mark is found again.
+    a.addFreeRegion(0, 64 * FRAME_SIZE);
+    try testing.expectEqual(@as(?u64, 0), a.allocContiguous(64, 64));
+    try a.freeContiguous(16 * FRAME_SIZE, 4);
+    try testing.expectEqual(@as(?u64, 16 * FRAME_SIZE), a.allocContiguous(4, 4));
 }

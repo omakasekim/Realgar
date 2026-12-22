@@ -31,7 +31,17 @@ zig build test
 
 # 독립형 x86_64 마이크로 커널 ELF 컴파일
 zig build -Doptimize=ReleaseSmall
+
+# 4 GiB 비트맵에서 물리 프레임 할당기 벤치마크 (ReleaseFast)
+zig build bench
 ```
+
+## 0.3.0 변경 사항
+
+- 프레임 비트맵 연산(`addFreeRegion`, `reserveRegion`, `allocContiguous`, `freeContiguous`)을 프레임 단위 비트 대신 64비트 워드 단위로 처리합니다. `allocContiguous`는 모두 사용 중인 앞부분을 다시 훑지 않도록 하한 표시(low-water mark)를 유지합니다. 결과는 이전과 같습니다.
+- `zig build bench` 측정(Apple M 시리즈, ReleaseFast, 중앙값): `fromMemoryMap` 1818 us에서 28 us, 1 GiB 할당 후 `allocContiguous(512, 512)` 64회 99 us에서 12 us, `allocContiguous(16, 1)` 64회 31.5 us에서 0.4 us.
+- `realgar inspect`는 이제 multiboot 헤더 전체가 하나의 PT_LOAD 세그먼트 파일 영역 안에 있어야 적재 가능으로 판정합니다. 이전에는 헤더의 첫 바이트만 확인했습니다.
+- `zig build test`로 49개의 호스트 테스트를 실행합니다.
 
 ## 0.2.0 변경 사항
 

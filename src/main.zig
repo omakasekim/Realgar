@@ -8,7 +8,7 @@ pub const multiboot2 = @import("multiboot2.zig");
 pub const pmm = @import("pmm.zig");
 pub const bootimage = @import("bootimage.zig");
 
-pub const version = "0.2.0";
+pub const version = "0.3.0";
 
 const usage =
     \\Usage:

@@ -22,7 +22,7 @@ Physical layout of the ReleaseSmall kernel image as reported by `realgar inspect
 ```
 0x0000_0000 - 0x000F_FFFF : Real Mode & BIOS Area (never handed out by the frame allocator)
 0x0010_0000 - 0x0010_003C : .multiboot (multiboot2 header at 0x100000, multiboot1 header at 0x100030)
-0x0010_1000 - 0x0010_2678 : .text (entry point 0x101000)
+0x0010_1000 - 0x0010_2796 : .text (entry point 0x101000)
 0x0010_3000 - 0x0010_35EC : .rodata
 0x0010_4000 - 0x0012_E058 : .bss (GDT, IDT, 128 KiB frame bitmap, 8-table early page table pool)
 ```
@@ -46,7 +46,30 @@ zig build -Doptimize=ReleaseSmall
 
 # Check the linked kernel ELF for a multiboot2 header a loader would find and load
 zig build inspect
+
+# Benchmark the physical frame allocator on a 4 GiB bitmap (ReleaseFast)
+zig build bench
 ```
+
+## 0.3.0: Faster Frame Allocator, Stricter Header Check
+
+### Word-at-a-time frame bitmap
+
+`addFreeRegion`, `reserveRegion`, `allocContiguous` and `freeContiguous` now work on whole 64-bit bitmap words (masks and popcount) instead of one bit per frame. `allocContiguous` also keeps a low-water mark below which every frame is in use, so it no longer rescans a fully allocated prefix. Results are unchanged: a randomized test checks every contiguous allocation against a reference first-fit search.
+
+`zig build bench` on an Apple M-series host, ReleaseFast, 4 GiB bitmap, median of 31 runs:
+
+| Operation | 0.2.0 | 0.3.0 |
+|---|---|---|
+| `fromMemoryMap`, 7-region PC map | 1818 us | 28 us |
+| `allocContiguous(512, 512)` x64 after 1 GiB of single-frame allocations | 99 us | 12 us |
+| `allocContiguous(512, 512)` x64, one free frame per 2 MiB in the first 2 GiB | 128 us | 74 us |
+| `allocContiguous(16, 1)` x64 | 31.5 us | 0.4 us |
+| `alloc` x65536 | 205 us | 199 us |
+
+### Header check covers the whole header
+
+`realgar inspect` used to call a multiboot1 or multiboot2 header loadable when only its first byte lay inside a PT_LOAD segment's file bytes. It now requires the whole header (12 bytes for multiboot1, `header_length` for multiboot2) to be inside one segment, so `zig build inspect` fails for an image whose header is cut off by the segment end.
 
 ## 0.2.0: Boot Information, Frame Allocator, Page Tables
 
@@ -90,7 +113,7 @@ Text output for the current kernel image:
 image size: 21056 bytes
 elf: ELF64 type=2 machine=62 (x86_64) entry=0x101000
   load offset=0x1000 paddr=0x100000 vaddr=0x100000 filesz=0x3c memsz=0x3c R--
-  load offset=0x2000 paddr=0x101000 vaddr=0x101000 filesz=0x1678 memsz=0x1678 R-X
+  load offset=0x2000 paddr=0x101000 vaddr=0x101000 filesz=0x1796 memsz=0x1796 R-X
   load offset=0x4000 paddr=0x103000 vaddr=0x103000 filesz=0x5ec memsz=0x5ec R--
   load offset=0x5000 paddr=0x104000 vaddr=0x104000 filesz=0x0 memsz=0x2a058 RW-
 multiboot1: offset=0x1030 flags=0x00000003 checksum=0xe4524ffb paddr=0x100030
@@ -104,7 +127,7 @@ Exit status is 0 when a multiboot2 header is present and, for ELF images, lies i
 
 ### Tests
 
-`zig build test` runs 46 host tests, including randomized checks of the frame allocator and the page table mapper against reference models, random mutation of boot information structures and ELF headers, and an end-to-end test of the kernel boot path against the mock UART.
+`zig build test` runs 49 host tests, including randomized checks of the frame allocator and the page table mapper against reference models, random mutation of boot information structures and ELF headers, and an end-to-end test of the kernel boot path against the mock UART.
 
 ## License
 
