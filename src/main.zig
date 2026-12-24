@@ -9,7 +9,7 @@ pub const pmm = @import("pmm.zig");
 pub const bootimage = @import("bootimage.zig");
 pub const trap = @import("trap.zig");
 
-pub const version = "0.3.0";
+pub const version = "0.4.0";
 
 const usage =
     \\Usage:

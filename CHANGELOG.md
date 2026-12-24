@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-24
 
 ### Added
 - 32-to-64-bit entry code (`src/boot.zig`): the image can be entered by a multiboot2 loader in 32-bit protected mode. It checks for long mode, sets up its own stack and page tables and calls the kernel in 64-bit mode.
