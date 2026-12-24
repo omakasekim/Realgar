@@ -361,11 +361,13 @@ pub const KernelLayout = struct {
 };
 
 /// Standard early-kernel layout: identity map [0, identity_len) and alias the
-/// same physical range at KERNEL_VMA_BASE, both writable and kernel-only.
+/// same physical range at KERNEL_VMA_BASE, both writable and kernel-only. On
+/// failure neither view stays mapped.
 pub fn buildKernelLayout(comptime Backend: type, space: *AddressSpace(Backend), identity_len: u64, allow_1g: bool) MapError!KernelLayout {
     if (identity_len > std.math.maxInt(u64) - KERNEL_VMA_BASE + 1) return error.AddressOverflow;
     const flags = PageFlags.WRITABLE | PageFlags.GLOBAL;
     const id = try space.mapRange(0, 0, identity_len, flags, allow_1g);
+    errdefer space.rollback(0, identity_len);
     const hh = try space.mapRange(KERNEL_VMA_BASE, 0, identity_len, flags, allow_1g);
     return .{ .identity = id, .higher_half = hh };
 }
@@ -594,6 +596,14 @@ test "kernel layout identity and higher-half views agree" {
     try std.testing.expectEqual(@as(usize, 2), l1.identity.pages_1g);
     try std.testing.expectEqual(@as(usize, 2), l1.higher_half.pages_1g);
     try std.testing.expectError(error.AddressOverflow, buildKernelLayout(TestPool, &as2, 4 * PAGE_SIZE_1G, true));
+}
+
+test "a failed kernel layout leaves nothing mapped" {
+    var pool: TablePool(4) = .{ .phys_base = 0x10_0000 }; // the second half needs a fifth table
+    var as = try AddressSpace(TablePool(4)).init(&pool);
+    try std.testing.expectError(error.OutOfTables, buildKernelLayout(TablePool(4), &as, PAGE_SIZE_1G, false));
+    try std.testing.expect(as.translate(0) == null);
+    try std.testing.expect(as.translate(PAGE_SIZE_1G - 1) == null);
 }
 
 test "randomized map/unmap agrees with a reference model" {

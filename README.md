@@ -2,16 +2,16 @@
 
 Bare-Metal x86_64 Long Mode Micro-Kernel Stub
 
-A freestanding x86_64 long-mode micro-kernel harness written in pure Zig without external assembly files or NASM toolchains. It carries multiboot1 and multiboot2 headers, but it has no 32-to-64-bit startup code yet, so a loader that enters in 32-bit protected mode (GRUB, QEMU `-kernel`) cannot start it directly.
+A freestanding x86_64 long-mode micro-kernel harness written in pure Zig without external assembly files or NASM toolchains. A multiboot2 loader enters it in 32-bit protected mode; the image switches to long mode, installs exception handlers, reads the memory map, builds a frame allocator and its own page tables, loads them and halts.
 
 ## Architecture
 
-- Pure Zig Kernel Entry: Naked entry point `_start` directly initializes machine state with zero external assembly boilerplate.
-- 4-Level Paging (PML4): Establishes identity-mapped physical memory using 2MB huge pages across PML4, PDPT, and Page Directory structures.
+- 32-to-64-bit Entry (`src/boot.zig`): `_start` checks for long mode, identity maps the first 4 GiB with 2 MiB pages, enables PAE, long mode and paging, and calls Zig code on a 32 KiB stack. The assembly is inline in the Zig source.
+- 4-Level Paging (PML4): The kernel then builds and loads its own tables: the first 1 GiB identity mapped and aliased at `0xFFFF_FFFF_8000_0000`.
 - 16550 UART Serial Console: Direct port I/O driver (`0x3F8` COM1) operating at 115200 baud (8N1) with FIFO buffering.
-- GDT & IDT Descriptors: Full 64-bit segment descriptors (Kernel CS `0x08`, Kernel DS `0x10`) and 256-entry interrupt gate table.
+- GDT, IDT and Exceptions (`src/trap.zig`): Kernel CS `0x08` and DS `0x10`, and handlers for the 32 CPU exceptions. An exception prints its name, error code, RIP, RSP, RFLAGS and, for page faults, CR2, then halts. Hardware interrupts stay disabled: there is no interrupt controller or timer driver.
 - Compact Binary Footprint: Generates a freestanding ELF64 image of about 21 KB (ReleaseSmall) carrying both a multiboot1 and a multiboot2 header.
-- Multiboot2 Boot Information: Bounds-checked parser for the loader's boot information (memory map, command line, loader name, basic memory info).
+- Multiboot2 Boot Information: Bounds-checked parser for the loader's boot information (memory map, modules, command line, loader name, basic memory info). Module memory is kept out of the free frame pool.
 - Physical Frame Allocator: Bitmap allocator over 4 KiB frames, built from the multiboot2 memory map.
 - Page Table Builder: 4-level mapper with 4 KiB, 2 MiB and 1 GiB leaves, translation, unmapping, and an identity plus higher-half kernel layout.
 
@@ -22,18 +22,51 @@ Physical layout of the ReleaseSmall kernel image as reported by `realgar inspect
 ```
 0x0000_0000 - 0x000F_FFFF : Real Mode & BIOS Area (never handed out by the frame allocator)
 0x0010_0000 - 0x0010_003C : .multiboot (multiboot2 header at 0x100000, multiboot1 header at 0x100030)
-0x0010_1000 - 0x0010_2796 : .text (entry point 0x101000)
-0x0010_3000 - 0x0010_35EC : .rodata
-0x0010_4000 - 0x0012_E058 : .bss (GDT, IDT, 128 KiB frame bitmap, 8-table early page table pool)
+0x0010_1000 - 0x0010_2E89 : .text (entry point 0x102b50)
+0x0010_3000 - 0x0010_3908 : .rodata
+0x0010_4000 - 0x0013_E000 : .bss (stack, boot page tables, GDT, IDT, 128 KiB frame bitmap, 8-table page table pool)
 ```
 
 The linker script exports `__kernel_start` and `__kernel_end` around this range so the kernel can keep it out of the free frame pool.
 
 ## Booting
 
-There is no supported emulator command yet. QEMU's `-kernel` option only loads multiboot1 images in 32-bit mode and rejects ELF64 files, and GRUB also enters multiboot kernels in 32-bit protected mode. Booting needs a 32-to-64-bit trampoline, which is not implemented.
+Any multiboot2 loader for x86 should be able to start the image, for example GRUB with this menu entry:
 
-`_start` is 64-bit code and expects to be entered in long mode, with the multiboot2 magic in RDI and the boot information address in RSI (System V convention), for example from a 32-to-64-bit loader trampoline. Booting under an emulator is not covered by the automated tests; the boot-time logic is tested on the host instead (see below).
+```
+menuentry "Realgar" {
+    multiboot2 /boot/realgar.elf
+    boot
+}
+```
+
+QEMU's `-kernel` option does not work: it only reads multiboot1 and rejects 64-bit ELF files. The multiboot1 header is only there for tools that look for it; the kernel refuses the multiboot1 magic.
+
+What has been tested: `scripts/boot_test.py` starts the linked image in an emulated CPU ([Unicorn](https://www.unicorn-engine.org/)) in the state a multiboot2 loader leaves, with random memory maps and modules, and compares the serial output and the number of free frames with its own calculation. It has not been run on real hardware or under GRUB yet.
+
+```bash
+python3 -m pip install unicorn
+python3 scripts/boot_test.py zig-out/bin/realgar.elf
+```
+
+Serial output (COM1) of the first boot in that test:
+
+```
+=== Realgar Bare-Metal x86_64 Micro-Kernel ===
+[BOOT] GDT loaded (CS=0x08, DS=0x10)
+[BOOT] IDT loaded (32 exception vectors), breakpoint handled
+[BOOT] Loader: boot_test
+[BOOT] Command line: root=/dev/ram0
+[MEM] 0x0000000000000000-0x000000000009FC00 available
+[MEM] 0x000000000009FC00-0x00000000000A0000 reserved
+[MEM] 0x00000000000F0000-0x0000000000100000 reserved
+[MEM] 0x0000000000100000-0x0000000004000000 available
+[MEM] 0x0000000000500000-0x0000000000512345 module initrd
+[MEM] Frames tracked: 16384, free: 16047 (64188 KiB)
+[PAGING] PML4 at 0x0000000000105000: identity and higher-half views of 1024 MiB in 5 tables
+[PAGING] CR3 loaded, higher-half view readable
+[BOOT] Realgar micro-kernel initialization complete. Halting CPU.
+```
 
 ## Building and Testing
 
@@ -50,6 +83,13 @@ zig build inspect
 # Benchmark the physical frame allocator on a 4 GiB bitmap (ReleaseFast)
 zig build bench
 ```
+
+## Unreleased: Boots From 32-bit Protected Mode
+
+- The image has the missing 32-to-64-bit entry code, a stack of its own, exception handlers, and switches to the page tables it builds. Before, `_start` was 64-bit code, which a loader would have entered in 32-bit mode.
+- Boot modules are parsed (`multiboot2.Module`), printed and reserved. Before, the frame allocator would have handed out their memory.
+- `realgar inspect` accepts ELF32 kernels, which multiboot2 loaders accept too, and no longer calls images bootable that are for another CPU or that give the loader no load address. It prints the reason.
+- `buildKernelLayout` leaves nothing mapped when it fails.
 
 ## 0.3.0: Faster Frame Allocator, Stricter Header Check
 
@@ -94,11 +134,11 @@ zig build bench
 
 ### Kernel boot path (`src/kernel.zig`)
 
-When entered with the multiboot2 magic, the kernel parses the boot information, prints the loader name, command line and memory map over COM1, builds the frame allocator (reserving the low 1 MiB, the kernel image and the boot information structure), and builds identity plus higher-half page tables for the first 1 GiB using 2 MiB pages, checking both views by translation. The new tables are not loaded into CR3. A wrong magic or a malformed structure is reported over serial and skipped.
+When entered with the multiboot2 magic, the kernel parses the boot information, prints the loader name, command line and memory map over COM1, builds the frame allocator (reserving the low 1 MiB, the kernel image and the boot information structure), and builds identity plus higher-half page tables for the first 1 GiB using 2 MiB pages, checking both views by translation. A wrong magic or a malformed structure is reported over serial and skipped.
 
 ### `realgar inspect`
 
-Reports the ELF64 load segments of an image and the multiboot1 and multiboot2 headers a loader would find, including the physical address each header is loaded to.
+Reports the ELF32 or ELF64 load segments of an image and the multiboot1 and multiboot2 headers a loader would find, including the physical address each header is loaded to.
 
 ```bash
 zig build -Doptimize=ReleaseSmall
@@ -111,11 +151,11 @@ Text output for the current kernel image:
 
 ```
 image size: 21056 bytes
-elf: ELF64 type=2 machine=62 (x86_64) entry=0x101000
+elf: ELF64 type=2 machine=62 (x86_64) entry=0x102b50
   load offset=0x1000 paddr=0x100000 vaddr=0x100000 filesz=0x3c memsz=0x3c R--
-  load offset=0x2000 paddr=0x101000 vaddr=0x101000 filesz=0x1796 memsz=0x1796 R-X
-  load offset=0x4000 paddr=0x103000 vaddr=0x103000 filesz=0x5ec memsz=0x5ec R--
-  load offset=0x5000 paddr=0x104000 vaddr=0x104000 filesz=0x0 memsz=0x2a058 RW-
+  load offset=0x2000 paddr=0x101000 vaddr=0x101000 filesz=0x1e89 memsz=0x1e89 R-X
+  load offset=0x4000 paddr=0x103000 vaddr=0x103000 filesz=0x908 memsz=0x908 R--
+  load offset=0x5000 paddr=0x104000 vaddr=0x104000 filesz=0x0 memsz=0x3a000 RW-
 multiboot1: offset=0x1030 flags=0x00000003 checksum=0xe4524ffb paddr=0x100030
 multiboot2: offset=0x1000 arch=0 length=48 checksum=0x17adaefa paddr=0x100000
   tag information_request type=1 flags=0x1 size=24 requests=6,1,2,4
@@ -123,11 +163,11 @@ multiboot2: offset=0x1000 arch=0 length=48 checksum=0x17adaefa paddr=0x100000
 multiboot2 bootable: yes
 ```
 
-Exit status is 0 when a multiboot2 header is present and, for ELF images, lies inside a loaded segment; 1 when it is not; 2 for usage or read errors. ELF parsing rejects program header tables and segments that point outside the file.
+Exit status is 0 when an x86 multiboot2 loader would accept the image, 1 when it would not (the reason is printed), and 2 for usage, read or write errors. ELF parsing rejects program header tables and segments that point outside the file.
 
 ### Tests
 
-`zig build test` runs 49 host tests, including randomized checks of the frame allocator and the page table mapper against reference models, random mutation of boot information structures and ELF headers, and an end-to-end test of the kernel boot path against the mock UART.
+`zig build test` runs 54 host tests, including randomized checks of the frame allocator and the page table mapper against reference models, random mutation of boot information structures and ELF headers, and an end-to-end test of the kernel boot path against the mock UART.
 
 ## License
 

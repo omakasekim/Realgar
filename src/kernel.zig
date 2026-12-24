@@ -6,6 +6,7 @@ pub const idt = @import("idt.zig");
 pub const paging = @import("paging.zig");
 pub const multiboot2 = @import("multiboot2.zig");
 pub const pmm = @import("pmm.zig");
+pub const trap = @import("trap.zig");
 
 const is_bare_metal = builtin.cpu.arch == .x86_64 and builtin.os.tag == .freestanding;
 
@@ -45,9 +46,6 @@ export const multiboot2_header: multiboot2.KernelHeader align(8) linksection(sec
 var kernel_gdt: gdt.GdtTable = undefined;
 var kernel_idt: idt.IdtTable = undefined;
 
-// Static 16KB stack
-var stack: [16384]u8 align(16) linksection(section_bss) = undefined;
-
 /// Highest physical address the frame bitmap describes (4 GiB).
 pub const MAX_TRACKED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Bytes identity mapped (and aliased at KERNEL_VMA_BASE) by the early page tables.
@@ -76,8 +74,8 @@ fn writeRange(serial: *const uart.SerialPort, base: u64, end: u64) void {
 
 /// Consumes the multiboot2 boot information: prints the memory map, builds the
 /// physical frame allocator from it, and builds identity plus higher-half page
-/// tables in a static pool, checking both views by walking them. The tables are
-/// not loaded into CR3 here. `kernel` is the physical range of the kernel image
+/// tables in a static pool, checking both views by walking them. Boot modules stay
+/// reserved. The tables are not loaded into CR3 here. `kernel` is the physical range of the kernel image
 /// (including .bss), which is never handed out as free memory.
 pub fn bootstrap(serial: *const uart.SerialPort, magic: u64, info_addr: usize, kernel: pmm.Range) ?BootReport {
     if (magic != multiboot2.BOOTLOADER_MAGIC) {
@@ -121,6 +119,16 @@ pub fn bootstrap(serial: *const uart.SerialPort, magic: u64, info_addr: usize, k
         .{ .base = info_addr, .length = info.totalSize() },
     };
     frame_allocator = pmm.BitmapAllocator.fromMemoryMap(&frame_bitmap, map, &reserved);
+    var tags = info.tags();
+    while (tags.next()) |tag| {
+        const m = multiboot2.Module.fromTag(tag) orelse continue;
+        frame_allocator.reserveRegion(m.start, m.end - m.start);
+        serial.writeString("[MEM] ");
+        writeRange(serial, m.start, m.end);
+        serial.writeString(" module ");
+        serial.writeString(m.cmdline);
+        serial.writeString("\n");
+    }
     const st = frame_allocator.stats();
     serial.writeString("[MEM] Frames tracked: ");
     serial.writeDecU64(st.total_frames);
@@ -170,55 +178,120 @@ fn kernelImageRange() pmm.Range {
     return .{ .base = start, .length = end - start };
 }
 
-// The entry symbol is only exported for the freestanding kernel image. Hosted
-// builds (unit tests, the CLI) get `_start` from the C runtime or std, and a
-// second definition would collide at link time.
+// Entry code and exception stubs (assembly) and the two functions they call.
+// Hosted builds (unit tests, the CLI) have none of these symbols.
 comptime {
-    if (is_bare_metal) @export(&kernelEntry, .{ .name = "_start" });
+    if (is_bare_metal) {
+        _ = @import("boot.zig");
+        @export(&kernelMain, .{ .name = "kernel_main64" });
+        @export(&trapDispatch, .{ .name = "trap_dispatch" });
+    }
 }
 
-/// Entry point, exported as `_start`. Follows the System V convention: a 64-bit
-/// loader trampoline passes the multiboot2 magic in RDI and the boot
-/// information address in RSI.
-fn kernelEntry(mb_magic: u64, mb_info: u64) callconv(.c) noreturn {
-    @setRuntimeSafety(false);
-
-    // Initialize serial console early for crash reporting
-    const serial = uart.SerialPort.init(uart.COM1_BASE);
-    serial.writeString("\r\n=== Realgar Bare-Metal x86_64 Micro-Kernel ===\r\n");
-    serial.writeString("[BOOT] Initializing Ring 0 Core Structures...\r\n");
-
-    // Initialize GDT
+/// Loads the kernel's own GDT and reloads every segment register from it.
+fn loadGdt() void {
     kernel_gdt = gdt.GdtTable.init();
     const gdtr = kernel_gdt.getDescriptor();
-    if (is_bare_metal) {
-        asm volatile ("lgdt (%[ptr])"
-            :
-            : [ptr] "r" (&gdtr),
-        );
-    }
-    serial.writeString("[BOOT] GDT loaded (CS=0x08, DS=0x10)\r\n");
+    if (!is_bare_metal) return;
+    asm volatile (
+        \\lgdt (%[ptr])
+        \\pushq %[cs]
+        \\leaq 1f(%%rip), %%rax
+        \\pushq %%rax
+        \\lretq
+        \\1:
+        \\movw %[ds], %%ax
+        \\movw %%ax, %%ds
+        \\movw %%ax, %%es
+        \\movw %%ax, %%ss
+        :
+        : [ptr] "r" (&gdtr),
+          [cs] "i" (@as(u64, gdt.KERNEL_CS)),
+          [ds] "i" (gdt.KERNEL_DS),
+        : .{ .rax = true, .memory = true });
+}
 
-    // Initialize IDT
+/// Points the 32 exception vectors at their stubs. The other 224 gates stay "not
+/// present": interrupts are never enabled, so nothing can raise them.
+fn loadIdt() void {
     kernel_idt = idt.IdtTable.init();
+    if (!is_bare_metal) return;
+    const stubs = @intFromPtr(@extern(*const u8, .{ .name = "trap_stubs" }));
+    for (0..trap.EXCEPTIONS) |v| {
+        kernel_idt.setGate(@intCast(v), stubs + v * trap.STUB_SIZE, gdt.KERNEL_CS, false, 0);
+    }
     const idtr = kernel_idt.getDescriptor();
-    if (is_bare_metal) {
-        asm volatile ("lidt (%[ptr])"
-            :
-            : [ptr] "r" (&idtr),
-        );
-    }
-    serial.writeString("[BOOT] IDT loaded (256 exception/interrupt vectors)\r\n");
+    asm volatile ("lidt (%[ptr])"
+        :
+        : [ptr] "r" (&idtr),
+        : .{ .memory = true });
+}
 
-    _ = bootstrap(&serial, mb_magic, @intCast(mb_info), kernelImageRange());
-
-    serial.writeString("[BOOT] Realgar micro-kernel initialization complete. Halting CPU.\r\n");
-
+fn halt() noreturn {
     while (true) {
-        if (is_bare_metal) {
-            asm volatile ("cli; hlt");
-        }
+        if (is_bare_metal) asm volatile ("cli; hlt");
     }
+}
+
+var breakpoint_seen: bool = false;
+
+/// Called by the exception stubs. A breakpoint returns to the code that raised it;
+/// everything else is reported and stops the CPU.
+fn trapDispatch(frame: *const trap.Frame) callconv(.c) void {
+    if (frame.vector == trap.BREAKPOINT) {
+        breakpoint_seen = true;
+        return;
+    }
+    const cr2 = if (is_bare_metal) asm volatile ("movq %%cr2, %[out]"
+        : [out] "=r" (-> u64),
+    ) else 0;
+    const serial = uart.SerialPort{ .base_port = uart.COM1_BASE };
+    trap.report(&serial, frame, cr2);
+    serial.writeString("[TRAP] Halting CPU.\n");
+    halt();
+}
+
+/// First Zig code of the kernel, called in 64-bit mode by `_start` with the loader
+/// magic and the boot information address.
+fn kernelMain(mb_magic: u64, mb_info: u64) callconv(.c) noreturn {
+    // Initialize the serial console first, for crash reporting.
+    const serial = uart.SerialPort.init(uart.COM1_BASE);
+    serial.writeString("\n=== Realgar Bare-Metal x86_64 Micro-Kernel ===\n");
+
+    loadGdt();
+    serial.writeString("[BOOT] GDT loaded (CS=0x08, DS=0x10)\n");
+
+    loadIdt();
+    if (is_bare_metal) asm volatile ("int3" ::: .{ .memory = true });
+    serial.writeString(if (@as(*volatile bool, &breakpoint_seen).*)
+        "[BOOT] IDT loaded (32 exception vectors), breakpoint handled\n"
+    else
+        "[BOOT] IDT check failed: breakpoint not delivered\n");
+
+    if (bootstrap(&serial, mb_magic, @intCast(mb_info), kernelImageRange())) |report| {
+        if (is_bare_metal) switchTables(&serial, report.pml4_phys);
+    }
+
+    serial.writeString("[BOOT] Realgar micro-kernel initialization complete. Halting CPU.\n");
+    halt();
+}
+
+/// Loads the page tables built by `bootstrap` and reads the multiboot2 header
+/// through the higher-half view to prove that they are in effect.
+fn switchTables(serial: *const uart.SerialPort, pml4_phys: u64) void {
+    asm volatile ("movq %[root], %%cr3"
+        :
+        : [root] "r" (pml4_phys),
+        : .{ .memory = true });
+    // Read back through volatile: as a constant sum, the address would become a
+    // relocation that does not fit in 32 bits.
+    var header_phys: usize = @intFromPtr(&multiboot2_header);
+    const phys = @as(*volatile usize, &header_phys).*;
+    const alias: *const volatile u32 = @ptrFromInt(paging.KERNEL_VMA_BASE + phys);
+    serial.writeString(if (alias.* == multiboot2.HEADER_MAGIC)
+        "[PAGING] CR3 loaded, higher-half view readable\n"
+    else
+        "[PAGING] CR3 loaded, higher-half view is wrong\n");
 }
 
 test "Multiboot header validity" {
@@ -268,6 +341,20 @@ test "bootstrap builds allocator and page tables from boot information" {
     try std.testing.expect(std.mem.indexOf(u8, out, "[MEM] 0x0000000000100000-0x0000000008000000 available\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "[MEM] Frames tracked: 32768, free: 32448 (129792 KiB)\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "identity and higher-half views of 1024 MiB in 5 tables\r\n") != null);
+}
+
+test "bootstrap keeps the frames of boot modules out of the free pool" {
+    var buf: [512]u8 align(8) = undefined;
+    var b = try multiboot2.InfoBuilder.init(&buf);
+    try b.addMemoryMap(&.{.{ .base = 0x100000, .length = 0x700000, .kind = .available }});
+    try b.addTag(@backingInt(multiboot2.InfoTagType.module), "\x00\x00\x10\x00\x01\x20\x10\x00initrd\x00"); // [0x100000, 0x102001)
+    const bytes = try b.finish();
+    uart.resetMockTx();
+    const serial = uart.SerialPort.init(uart.COM1_BASE);
+    const report = bootstrap(&serial, multiboot2.BOOTLOADER_MAGIC, @intFromPtr(bytes.ptr), .{ .base = 0x200000, .length = 0x1000 }).?;
+    try std.testing.expectEqual(@as(u64, 0x700 - 3 - 1), report.free_frames);
+    try std.testing.expectEqual(@as(?u64, 0x103000), frame_allocator.alloc());
+    try std.testing.expect(std.mem.indexOf(u8, uart.getMockTxOutput(), "-0x0000000000102001 module initrd\r\n") != null);
 }
 
 test "bootstrap refuses a wrong magic or a corrupted structure" {

@@ -22,5 +22,9 @@ jobs:
       - run: zig build test
       - run: zig build -Doptimize=ReleaseSmall
       - run: zig build inspect
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install unicorn==2.1.4
+          "$RUNNER_TEMP/venv/bin/python" scripts/boot_test.py zig-out/bin/realgar.elf 20
       - run: zig build bench
       - run: python3 .github/scripts/repo_guard.py .

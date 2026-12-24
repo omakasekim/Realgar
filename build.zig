@@ -20,6 +20,9 @@ pub fn build(b: *std.Build) void {
         .cpu_arch = .x86_64,
         .os_tag = .freestanding,
         .abi = .none,
+        // The kernel never enables or saves the vector registers.
+        .cpu_features_sub = std.Target.x86.featureSet(&.{ .mmx, .sse, .sse2, .avx, .avx2, .x87 }),
+        .cpu_features_add = std.Target.x86.featureSet(&.{.soft_float}),
     });
 
     const kernel = b.addExecutable(.{
@@ -28,6 +31,8 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/kernel.zig"),
             .target = kernel_target,
             .optimize = .ReleaseSmall,
+            // An exception would overwrite data below the stack pointer.
+            .red_zone = false,
         }),
     });
     kernel.setLinkerScript(b.path("linker.ld"));

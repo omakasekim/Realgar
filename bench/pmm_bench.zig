@@ -25,7 +25,7 @@ fn report(out: *std.Io.Writer, name: []const u8, samples: []i96) !void {
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     var out_buf: [4096]u8 = undefined;
-    var out_file = std.Io.File.stdout().writer(io, &out_buf);
+    var out_file = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const out = &out_file.interface;
 
     // A typical PC memory map: low memory, the BIOS hole, 1 MiB .. 3 GiB usable,

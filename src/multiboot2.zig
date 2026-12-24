@@ -332,6 +332,26 @@ pub const BasicMemInfo = struct {
     mem_upper: u32,
 };
 
+/// A file the loader placed in memory for the kernel, such as an initial ramdisk.
+pub const Module = struct {
+    start: u32,
+    /// Exclusive.
+    end: u32,
+    cmdline: []const u8,
+
+    /// The module described by `tag`, or null for any other tag. The tag must come
+    /// from a parsed `BootInfo`.
+    pub fn fromTag(tag: Tag) ?Module {
+        if (tag.tag_type != @backingInt(InfoTagType.module)) return null;
+        const text = tag.payload[8..];
+        return .{
+            .start = readU32(tag.payload, 0),
+            .end = readU32(tag.payload, 4),
+            .cmdline = text[0..std.mem.indexOfScalar(u8, text, 0).?],
+        };
+    }
+};
+
 pub const Tag = struct {
     tag_type: u32,
     /// Bytes after the 8-byte tag header, exactly `size - 8` long.
@@ -405,6 +425,10 @@ pub const BootInfo = struct {
                 if (std.mem.indexOfScalar(u8, payload, 0) == null) return error.UnterminatedString;
             },
             .basic_meminfo => if (payload.len < 8) return error.BadTagLength,
+            .module => {
+                if (payload.len < 8 or readU32(payload, 4) < readU32(payload, 0)) return error.BadTagLength;
+                if (std.mem.indexOfScalar(u8, payload[8..], 0) == null) return error.UnterminatedString;
+            },
             .mmap => {
                 if (payload.len < 8) return error.BadTagLength;
                 const entry_size = readU32(payload, 0);
@@ -685,6 +709,30 @@ test "boot info parser rejects hostile structures" {
     try testing.expectError(error.MissingEndTag, BootInfo.parse(work[0..good.len]));
 
     try testing.expectError(error.Truncated, BootInfo.parse(work[0..4]));
+}
+
+test "module tags are validated and read" {
+    var buf: [128]u8 align(8) = undefined;
+    const Case = struct { payload: []const u8, err: ?ParseError };
+    for ([_]Case{
+        .{ .payload = "\x00\x10\x00\x00\x00\x20\x00\x00a b\x00", .err = null },
+        .{ .payload = "\x00\x10\x00\x00\x00\x10\x00\x00\x00", .err = null },
+        .{ .payload = "\x00\x10\x00\x00\x00\x0F\x00\x00\x00", .err = error.BadTagLength },
+        .{ .payload = "\x00\x10\x00\x00", .err = error.BadTagLength },
+        .{ .payload = "\x00\x10\x00\x00\x00\x20\x00\x00ab", .err = error.UnterminatedString },
+    }) |c| {
+        var b = try InfoBuilder.init(&buf);
+        try b.addTag(@backingInt(InfoTagType.module), c.payload);
+        const bytes = try b.finish();
+        if (c.err) |e| {
+            try testing.expectError(e, BootInfo.parse(bytes));
+            continue;
+        }
+        const info = try BootInfo.parse(bytes);
+        const m = Module.fromTag(info.findTag(.module).?).?;
+        try testing.expectEqual(@as(u32, 0x1000), m.start);
+        try testing.expect(m.end >= m.start and m.cmdline.len <= 3);
+    }
 }
 
 test "memory map entry size validation" {

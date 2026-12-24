@@ -1,4 +1,4 @@
-//! Host-side inspection of a kernel image: ELF64 program headers plus the
+//! Host-side inspection of a kernel image: ELF program headers plus the
 //! multiboot1 and multiboot2 headers a loader would find, including the
 //! physical address each header is loaded to. Used by `realgar inspect`.
 
@@ -31,7 +31,7 @@ pub fn findMultiboot1(image: []const u8) ?Mb1Header {
 
 pub const ElfError = error{
     NotElf,
-    NotElf64,
+    BadClass,
     NotLittleEndian,
     Truncated,
     BadProgramHeaders,
@@ -40,6 +40,7 @@ pub const ElfError = error{
 };
 
 pub const PT_LOAD: u32 = 1;
+pub const EM_386: u16 = 3;
 pub const EM_X86_64: u16 = 62;
 pub const MAX_LOADS: usize = 32;
 
@@ -53,6 +54,8 @@ pub const Segment = struct {
 };
 
 pub const ElfInfo = struct {
+    /// 32 or 64.
+    bits: u8,
     elf_type: u16,
     machine: u16,
     entry: u64,
@@ -83,21 +86,29 @@ fn rd(comptime T: type, image: []const u8, off: usize) T {
     return std.mem.readInt(T, image[off..][0..@sizeOf(T)], .little);
 }
 
-pub fn parseElf64(image: []const u8) ElfError!ElfInfo {
+/// Reads the header and the PT_LOAD entries of a little-endian ELF32 or ELF64
+/// image. Multiboot2 loaders accept both.
+pub fn parseElf(image: []const u8) ElfError!ElfInfo {
     if (image.len < 4 or !std.mem.eql(u8, image[0..4], "\x7fELF")) return error.NotElf;
-    if (image.len < 64) return error.Truncated;
-    if (image[4] != 2) return error.NotElf64;
+    if (image.len < 6) return error.Truncated;
+    const is64 = switch (image[4]) {
+        1 => false,
+        2 => true,
+        else => return error.BadClass,
+    };
     if (image[5] != 1) return error.NotLittleEndian;
+    if (image.len < @as(usize, if (is64) 64 else 52)) return error.Truncated;
     var info = ElfInfo{
+        .bits = if (is64) 64 else 32,
         .elf_type = rd(u16, image, 16),
         .machine = rd(u16, image, 18),
-        .entry = rd(u64, image, 24),
+        .entry = if (is64) rd(u64, image, 24) else rd(u32, image, 24),
     };
-    const phoff = rd(u64, image, 32);
-    const phentsize = rd(u16, image, 54);
-    const phnum = rd(u16, image, 56);
+    const phoff: u64 = if (is64) rd(u64, image, 32) else rd(u32, image, 28);
+    const phentsize = rd(u16, image, if (is64) 54 else 42);
+    const phnum = rd(u16, image, if (is64) 56 else 44);
     if (phnum == 0) return info;
-    if (phentsize < 56) return error.BadProgramHeaders;
+    if (phentsize < @as(u16, if (is64) 56 else 32)) return error.BadProgramHeaders;
     const table_len = @as(u64, phentsize) * phnum;
     const table_end = std.math.add(u64, phoff, table_len) catch return error.BadProgramHeaders;
     if (table_end > image.len) return error.BadProgramHeaders;
@@ -105,13 +116,20 @@ pub fn parseElf64(image: []const u8) ElfError!ElfInfo {
     for (0..phnum) |i| {
         const p: usize = @intCast(phoff + @as(u64, i) * phentsize);
         if (rd(u32, image, p) != PT_LOAD) continue;
-        const seg = Segment{
+        const seg: Segment = if (is64) .{
             .flags = rd(u32, image, p + 4),
             .offset = rd(u64, image, p + 8),
             .vaddr = rd(u64, image, p + 16),
             .paddr = rd(u64, image, p + 24),
             .filesz = rd(u64, image, p + 32),
             .memsz = rd(u64, image, p + 40),
+        } else .{
+            .offset = rd(u32, image, p + 4),
+            .vaddr = rd(u32, image, p + 8),
+            .paddr = rd(u32, image, p + 12),
+            .filesz = rd(u32, image, p + 16),
+            .memsz = rd(u32, image, p + 20),
+            .flags = rd(u32, image, p + 24),
         };
         const seg_end = std.math.add(u64, seg.offset, seg.filesz) catch return error.SegmentOutOfFile;
         if (seg_end > image.len) return error.SegmentOutOfFile;
@@ -142,12 +160,28 @@ pub const Report = struct {
         return e.fileRangeToPhys(h.offset, h.header_length);
     }
 
-    /// A loader can boot the image through multiboot2 and, for ELF images,
-    /// every header byte is part of one loaded segment.
+    /// Why an x86 multiboot2 loader would refuse the image, or null if it takes it.
+    pub fn multiboot2Problem(self: *const Report) ?[]const u8 {
+        const h = self.mb2 orelse return "no valid multiboot2 header in the first 32 KiB";
+        if (h.architecture != multiboot2.ARCH_I386) return "the multiboot2 header is not for x86";
+        if (self.elf) |e| {
+            if (e.machine != EM_386 and e.machine != EM_X86_64) return "the ELF machine is not x86";
+            if (self.mb2Phys() == null) return "the multiboot2 header is not inside one loaded segment";
+            return null;
+        }
+        if (self.elf_error.? != error.NotElf) return "the ELF headers are damaged or not supported";
+        // Without ELF headers only an address tag says where to load the image, and
+        // only an entry address tag where to start it.
+        for ([_]multiboot2.HeaderTagType{ .address, .entry_address }) |want| {
+            for (h.tags()) |t| {
+                if (t.tag_type == @backingInt(want)) break;
+            } else return "not an ELF image, and the header has no address and entry address tags";
+        }
+        return null;
+    }
+
     pub fn bootableMultiboot2(self: *const Report) bool {
-        if (self.mb2 == null) return false;
-        if (self.elf != null) return self.mb2Phys() != null;
-        return self.elf_error.? == error.NotElf;
+        return self.multiboot2Problem() == null;
     }
 };
 
@@ -159,7 +193,7 @@ pub fn inspect(image: []const u8) Report {
         .mb1 = findMultiboot1(image),
         .mb2 = multiboot2.findHeader(image),
     };
-    if (parseElf64(image)) |e| {
+    if (parseElf(image)) |e| {
         report.elf = e;
     } else |err| {
         report.elf_error = err;
@@ -178,8 +212,8 @@ fn segmentFlags(flags: u32) [3]u8 {
 pub fn writeText(report: *const Report, image: []const u8, w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.print("image size: {d} bytes\n", .{report.size});
     if (report.elf) |*e| {
-        try w.print("elf: ELF64 type={d} machine={d}{s} entry=0x{x}\n", .{
-            e.elf_type, e.machine, if (e.machine == EM_X86_64) " (x86_64)" else "", e.entry,
+        try w.print("elf: ELF{d} type={d} machine={d}{s} entry=0x{x}\n", .{
+            e.bits, e.elf_type, e.machine, if (e.machine == EM_X86_64) " (x86_64)" else if (e.machine == EM_386) " (i386)" else "", e.entry,
         });
         for (e.loads()) |s| {
             const f = segmentFlags(s.flags);
@@ -218,7 +252,11 @@ pub fn writeText(report: *const Report, image: []const u8, w: *std.Io.Writer) st
     } else {
         try w.writeAll("multiboot2: not found\n");
     }
-    try w.print("multiboot2 bootable: {s}\n", .{if (report.bootableMultiboot2()) "yes" else "no"});
+    if (report.multiboot2Problem()) |why| {
+        try w.print("multiboot2 bootable: no ({s})\n", .{why});
+    } else {
+        try w.writeAll("multiboot2 bootable: yes\n");
+    }
 }
 
 pub fn writeJson(report: *const Report, image: []const u8, path: []const u8, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -226,7 +264,7 @@ pub fn writeJson(report: *const Report, image: []const u8, path: []const u8, w: 
     try std.json.Stringify.encodeJsonString(path, .{}, w);
     try w.print(",\"size\":{d},\"elf\":", .{report.size});
     if (report.elf) |*e| {
-        try w.print("{{\"type\":{d},\"machine\":{d},\"entry\":{d},\"loads\":[", .{ e.elf_type, e.machine, e.entry });
+        try w.print("{{\"bits\":{d},\"type\":{d},\"machine\":{d},\"entry\":{d},\"loads\":[", .{ e.bits, e.elf_type, e.machine, e.entry });
         for (e.loads(), 0..) |s, i| {
             if (i != 0) try w.writeAll(",");
             const f = segmentFlags(s.flags);
@@ -345,7 +383,43 @@ test "raw image without ELF wrapper is judged on the header alone" {
     @memcpy(buf[8..][0..48], std.mem.asBytes(&hdr));
     const r = inspect(&buf);
     try testing.expectEqual(ElfError.NotElf, r.elf_error.?);
+    // No ELF headers and no address tags: a loader cannot know where to put it.
+    try testing.expect(r.mb2 != null and !r.bootableMultiboot2());
+
+    // The same header with an address and an entry address tag.
+    var hw = std.Io.Writer.fixed(&buf);
+    const length = 16 + 24 + 16 + 8;
+    for ([_]u32{ multiboot2.HEADER_MAGIC, 0, length, multiboot2.headerChecksum(0, length) }) |v| try hw.writeInt(u32, v, .little);
+    for ([_]u32{ 2, 24, 0x100000, 0x100000, 0, 0, 3, 12, 0x100040, 0, 0, 8 }) |v| try hw.writeInt(u32, v, .little);
+    try testing.expect(inspect(&buf).bootableMultiboot2());
+}
+
+test "ELF32 kernels and foreign architectures" {
+    var buf: [0x1100]u8 = undefined;
+    const image = buildTestElf(&buf);
+    @memset(image[4..0x200], 0);
+    image[4] = 1; // ELFCLASS32
+    image[5] = 1;
+    std.mem.writeInt(u16, image[18..20], EM_386, .little);
+    std.mem.writeInt(u32, image[24..28], 0x100100, .little);
+    std.mem.writeInt(u32, image[28..32], 52, .little);
+    std.mem.writeInt(u16, image[42..44], 32, .little);
+    std.mem.writeInt(u16, image[44..46], 1, .little);
+    for ([_]u32{ PT_LOAD, 0x1000, 0xC0100000, 0x100000, 0x100, 0x200, 5 }, 0..) |v, i| {
+        std.mem.writeInt(u32, image[52 + i * 4 ..][0..4], v, .little);
+    }
+    const r = inspect(image);
+    try testing.expectEqual(@as(u8, 32), r.elf.?.bits);
+    try testing.expectEqual(@as(u64, 0x100100), r.elf.?.entry);
+    try testing.expectEqual(@as(?u64, 0x100010), r.mb2Phys());
     try testing.expect(r.bootableMultiboot2());
+
+    std.mem.writeInt(u16, image[18..20], 183, .little); // aarch64
+    try testing.expect(!inspect(image).bootableMultiboot2());
+    std.mem.writeInt(u16, image[18..20], EM_386, .little);
+    std.mem.writeInt(u32, image[0x1014..][0..4], multiboot2.ARCH_MIPS32, .little);
+    std.mem.writeInt(u32, image[0x101C..][0..4], multiboot2.headerChecksum(multiboot2.ARCH_MIPS32, 48), .little);
+    try testing.expect(inspect(image).mb2 != null and !inspect(image).bootableMultiboot2());
 }
 
 test "hostile ELF headers are rejected without out-of-bounds reads" {
@@ -355,32 +429,32 @@ test "hostile ELF headers are rejected without out-of-bounds reads" {
     var work: [0x1100]u8 = undefined;
     @memcpy(&work, image);
     std.mem.writeInt(u64, work[32..40], 0xFFFF_FFFF_FFFF_FFF0, .little); // phoff overflow
-    try testing.expectError(error.BadProgramHeaders, parseElf64(&work));
+    try testing.expectError(error.BadProgramHeaders, parseElf(&work));
 
     @memcpy(&work, image);
     std.mem.writeInt(u16, work[56..58], 0xFFFF, .little); // phnum past file end
-    try testing.expectError(error.BadProgramHeaders, parseElf64(&work));
+    try testing.expectError(error.BadProgramHeaders, parseElf(&work));
 
     @memcpy(&work, image);
     std.mem.writeInt(u16, work[54..56], 8, .little); // phentsize too small
-    try testing.expectError(error.BadProgramHeaders, parseElf64(&work));
+    try testing.expectError(error.BadProgramHeaders, parseElf(&work));
 
     @memcpy(&work, image);
     std.mem.writeInt(u64, work[64 + 32 ..][0..8], 0xFFFF_FFFF, .little); // filesz past end
-    try testing.expectError(error.SegmentOutOfFile, parseElf64(&work));
+    try testing.expectError(error.SegmentOutOfFile, parseElf(&work));
 
     @memcpy(&work, image);
     std.mem.writeInt(u64, work[64 + 40 ..][0..8], 0x10, .little); // memsz < filesz
-    try testing.expectError(error.BadProgramHeaders, parseElf64(&work));
+    try testing.expectError(error.BadProgramHeaders, parseElf(&work));
 
     @memcpy(&work, image);
-    work[4] = 1;
-    try testing.expectError(error.NotElf64, parseElf64(&work));
+    work[4] = 3;
+    try testing.expectError(error.BadClass, parseElf(&work));
     work[4] = 2;
     work[5] = 2;
-    try testing.expectError(error.NotLittleEndian, parseElf64(&work));
-    try testing.expectError(error.Truncated, parseElf64(image[0..20]));
-    try testing.expectError(error.NotElf, parseElf64(image[0..2]));
+    try testing.expectError(error.NotLittleEndian, parseElf(&work));
+    try testing.expectError(error.Truncated, parseElf(image[0..20]));
+    try testing.expectError(error.NotElf, parseElf(image[0..2]));
 
     // Random corruption of the first 128 bytes never crashes.
     var prng = std.Random.DefaultPrng.init(0xE1F64);

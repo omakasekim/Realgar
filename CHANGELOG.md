@@ -2,6 +2,28 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- 32-to-64-bit entry code (`src/boot.zig`): the image can be entered by a multiboot2 loader in 32-bit protected mode. It checks for long mode, sets up its own stack and page tables and calls the kernel in 64-bit mode.
+- Handlers for the 32 CPU exceptions (`src/trap.zig`): name, error code, RIP, RSP, RFLAGS and CR2 over serial, then halt. The boot path raises a breakpoint to check that they work.
+- The kernel loads the page tables it builds into CR3 and checks the higher-half view.
+- `multiboot2.Module`: boot modules are validated, printed and kept out of the free frame pool.
+- `scripts/boot_test.py`: boots the linked image in an emulated CPU with random memory maps; CI runs it.
+- `realgar inspect` reads ELF32 images and prints why an image is not bootable; the JSON has a `bits` field.
+
+### Fixed
+- `_start` was 64-bit code without a stack, although the multiboot2 header promises a 32-bit entry: a real loader would have crashed it.
+- The segment registers were not reloaded after `lgdt`, and all IDT gates were empty, so any exception reset the machine.
+- The frame allocator could hand out the memory of boot modules.
+- `realgar inspect` called images bootable that are built for another CPU, have a multiboot2 header for MIPS, have damaged ELF headers, or are not ELF and give no load address. It rejected ELF32 kernels, which loaders accept.
+- `buildKernelLayout` left the identity view mapped when the higher-half view failed.
+- `realgar` ignored errors when writing its output and exited with 0; appending the output to a file could overwrite its beginning.
+- The self-test text claimed a UEFI target that does not exist.
+
+### Changed
+- The kernel image is built without vector registers and without a red zone, which the exception handlers need.
+
 ## [0.3.0] - 2026-12-22
 
 ### Changed

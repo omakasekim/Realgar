@@ -7,6 +7,7 @@ pub const kernel = @import("kernel.zig");
 pub const multiboot2 = @import("multiboot2.zig");
 pub const pmm = @import("pmm.zig");
 pub const bootimage = @import("bootimage.zig");
+pub const trap = @import("trap.zig");
 
 pub const version = "0.3.0";
 
@@ -19,7 +20,7 @@ const usage =
     \\  realgar help                   show this help
     \\
     \\inspect exits 0 when the image carries a multiboot2 header that a loader
-    \\would find and load, 1 when it does not, and 2 on usage or read errors.
+    \\would find and load, 1 when it does not, and 2 on usage, read or write errors.
     \\
 ;
 
@@ -32,24 +33,28 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
     var out_buf: [4096]u8 = undefined;
-    var out_file = std.Io.File.stdout().writer(io, &out_buf);
+    var out_file = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const out = &out_file.interface;
     var err_buf: [1024]u8 = undefined;
-    var err_file = std.Io.File.stderr().writer(io, &err_buf);
+    var err_file = std.Io.File.stderr().writerStreaming(io, &err_buf);
     const err = &err_file.interface;
 
-    const status = run(args, init, out, err) catch |e| blk: {
-        err.print("realgar: {s}\n", .{@errorName(e)}) catch {};
+    var status = run(args, init, out, err) catch |e| blk: {
+        if (e != error.WriteFailed) err.print("realgar: {s}\n", .{@errorName(e)}) catch {};
         break :blk 2;
     };
     out.flush() catch {};
+    if (out_file.err) |e| {
+        err.print("realgar: cannot write the output: {s}\n", .{@errorName(e)}) catch {};
+        status = 2;
+    }
     err.flush() catch {};
     if (status != 0) std.process.exit(status);
 }
 
 fn run(args: []const [:0]const u8, init: std.process.Init, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     if (args.len < 2) {
-        selfTest(out) catch {};
+        try selfTest(out);
         return 0;
     }
     const cmd = args[1];
@@ -99,7 +104,6 @@ fn run(args: []const [:0]const u8, init: std.process.Init, out: *std.Io.Writer, 
 fn selfTest(out: *std.Io.Writer) !void {
     try out.writeAll(
         \\Realgar: Bare-Metal x86_64 Long Mode Micro-Kernel Stub
-        \\Status: Ring 0 Freestanding UEFI / Multiboot2 Target Ready
         \\
     );
 
@@ -119,4 +123,5 @@ test {
     _ = @import("multiboot2.zig");
     _ = @import("pmm.zig");
     _ = @import("bootimage.zig");
+    _ = @import("trap.zig");
 }
