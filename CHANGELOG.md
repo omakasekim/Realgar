@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.4.1] - 2027-01-02
 
 ### Fixed
 - `realgar inspect` and `zig build inspect` called an ELF image bootable whose entry point is in no loaded segment (for example 0, when the linker found no entry symbol), or whose segments have physical addresses above 4 GiB (a higher-half kernel linked without `AT()`). No loader can start such an image in 32-bit mode; the reason is now printed and the exit status is 1.
