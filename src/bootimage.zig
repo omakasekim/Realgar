@@ -76,9 +76,19 @@ pub const ElfInfo = struct {
     pub fn fileRangeToPhys(self: *const ElfInfo, off: u64, len: u64) ?u64 {
         for (self.loads()) |s| {
             if (off >= s.offset and off - s.offset < s.filesz and len <= s.filesz - (off - s.offset))
-                return s.paddr + (off - s.offset);
+                return std.math.add(u64, s.paddr, off - s.offset) catch null;
         }
         return null;
+    }
+
+    /// Whether the entry point lies in a PT_LOAD, given as a virtual or as a
+    /// physical address.
+    pub fn entryIsLoaded(self: *const ElfInfo) bool {
+        for (self.loads()) |s| {
+            if (self.entry >= s.vaddr and self.entry - s.vaddr < s.memsz) return true;
+            if (self.entry >= s.paddr and self.entry - s.paddr < s.memsz) return true;
+        }
+        return false;
     }
 };
 
@@ -167,6 +177,14 @@ pub const Report = struct {
         if (self.elf) |e| {
             if (e.machine != EM_386 and e.machine != EM_X86_64) return "the ELF machine is not x86";
             if (self.mb2Phys() == null) return "the multiboot2 header is not inside one loaded segment";
+            // The kernel is entered in 32-bit mode without paging.
+            for (e.loads()) |s| {
+                if (s.memsz > 0 and s.paddr +| s.memsz > 1 << 32) return "a segment has a physical address above 4 GiB";
+            }
+            for (h.tags()) |t| {
+                if (t.tag_type == @backingInt(multiboot2.HeaderTagType.entry_address)) return null;
+            }
+            if (!e.entryIsLoaded()) return "the entry point is not inside a loaded segment";
             return null;
         }
         if (self.elf_error.? != error.NotElf) return "the ELF headers are damaged or not supported";
@@ -342,7 +360,7 @@ fn buildTestElf(buf: []u8) []u8 {
     std.mem.writeInt(u64, ph[16..24], 0x100000, .little);
     std.mem.writeInt(u64, ph[24..32], 0x100000, .little);
     std.mem.writeInt(u64, ph[32..40], 0x100, .little);
-    std.mem.writeInt(u64, ph[40..48], 0x100, .little);
+    std.mem.writeInt(u64, ph[40..48], 0x2000, .little);
     const hdr = multiboot2.KernelHeader.make();
     @memcpy(buf[0x1010..][0..48], std.mem.asBytes(&hdr));
     // multiboot1 header right before it.
@@ -375,6 +393,24 @@ test "header outside every loaded segment is not bootable" {
     try testing.expect(r.mb2 != null);
     try testing.expect(r.mb2Phys() == null);
     try testing.expect(!r.bootableMultiboot2());
+}
+
+test "an image whose entry point is not loaded, or that needs memory above 4 GiB, is not bootable" {
+    var buf: [0x1100]u8 = undefined;
+    const image = buildTestElf(&buf);
+    for ([_]u64{ 0, 0xFFFFF, 0x102000 }) |entry| { // 0 is what ld writes without an entry symbol
+        std.mem.writeInt(u64, image[24..32], entry, .little);
+        try testing.expect(!inspect(image).bootableMultiboot2());
+    }
+    // A higher-half entry inside a segment that is loaded low is fine.
+    std.mem.writeInt(u64, image[24..32], 0xFFFF_FFFF_8010_1000, .little);
+    std.mem.writeInt(u64, image[64 + 16 ..][0..8], 0xFFFF_FFFF_8010_0000, .little);
+    try testing.expect(inspect(image).bootableMultiboot2());
+    // Without AT() in the linker script the physical address is high as well.
+    for ([_]u64{ 0xFFFF_FFFF_8010_0000, 0x1_0000_0000, 0xFFFF_F000, std.math.maxInt(u64) - 0xF }) |paddr| {
+        std.mem.writeInt(u64, image[64 + 24 ..][0..8], paddr, .little);
+        try testing.expect(!inspect(image).bootableMultiboot2());
+    }
 }
 
 test "raw image without ELF wrapper is judged on the header alone" {

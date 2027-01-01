@@ -167,7 +167,7 @@ Exit status is 0 when an x86 multiboot2 loader would accept the image, 1 when it
 
 ### Tests
 
-`zig build test` runs 54 host tests, including randomized checks of the frame allocator and the page table mapper against reference models, random mutation of boot information structures and ELF headers, and an end-to-end test of the kernel boot path against the mock UART.
+`zig build test` runs 55 host tests, including randomized checks of the frame allocator and the page table mapper against reference models, random mutation of boot information structures and ELF headers, and an end-to-end test of the kernel boot path against the mock UART.
 
 ## License
 
